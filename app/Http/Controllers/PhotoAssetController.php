@@ -14,7 +14,11 @@ class PhotoAssetController extends Controller
         $assets = PhotoAsset::latest()->get();
 
         $assets->transform(function ($asset) {
-            $asset->image_url = asset('storage/' . $asset->file_path);
+            if (filter_var($asset->file_path, FILTER_VALIDATE_URL)) {
+                $asset->image_url = $asset->file_path;
+            } else {
+                $asset->image_url = asset('storage/' . $asset->file_path);
+            }
             return $asset;
         });
 
@@ -29,7 +33,11 @@ class PhotoAssetController extends Controller
             ->get();
 
         $frames->transform(function ($frame) {
-            $frame->image_url = asset('storage/' . $frame->file_path);
+            if (filter_var($frame->file_path, FILTER_VALIDATE_URL)) {
+                $frame->image_url = $frame->file_path;
+            } else {
+                $frame->image_url = asset('storage/' . $frame->file_path);
+            }
             return $frame;
         });
 
@@ -48,10 +56,18 @@ class PhotoAssetController extends Controller
             'image' => 'required|image|mimes:png,jpg,jpeg|max:5120',
             'config' => 'nullable|string',
             'is_active' => 'required|boolean',
-            // Menerima JSON string dari frontend
         ]);
 
-        $filePath = $request->file('image')->store('photo_assets', 'public');
+        $imageFile = $request->file('image');
+        $fileName = 'asset_' . time() . '_' . uniqid() . '.' . $imageFile->getClientOriginalExtension();
+        
+        // Simpan lokal (backup)
+        $imageFile->storeAs('photo_assets', $fileName, 'public');
+
+        // Upload ke Google Drive
+        $googleDriveService = app(\App\Services\GoogleDriveService::class);
+        $fileContent = file_get_contents($imageFile->getRealPath());
+        $driveFile = $googleDriveService->uploadFile($fileContent, $fileName, $imageFile->getMimeType());
 
         // Decode JSON dari frontend menjadi array PHP
         $configData = null;
@@ -62,9 +78,9 @@ class PhotoAssetController extends Controller
         $asset = PhotoAsset::create([
             'name' => $request->name,
             'type' => $request->type,
-            'file_path' => $filePath,
+            'file_path' => $driveFile['webContentLink'],
             'is_active' => $request->is_active,
-            'config' => $configData, // Simpan ke database
+            'config' => $configData,
         ]);
 
         return response()->json([
@@ -93,10 +109,32 @@ class PhotoAssetController extends Controller
         $filePath = $asset->file_path;
 
         if ($request->hasFile('image')) {
-            if (Storage::disk('public')->exists($asset->file_path)) {
-                Storage::disk('public')->delete($asset->file_path);
+            // Delete old file from Google Drive if it exists
+            if (filter_var($asset->file_path, FILTER_VALIDATE_URL)) {
+                $parsedUrl = parse_url($asset->file_path);
+                parse_str($parsedUrl['query'] ?? '', $queryParams);
+                $fileId = $queryParams['id'] ?? null;
+                if ($fileId) {
+                    $googleDriveService = app(\App\Services\GoogleDriveService::class);
+                    $googleDriveService->deleteFile($fileId);
+                }
+            } else {
+                if (Storage::disk('public')->exists($asset->file_path)) {
+                    Storage::disk('public')->delete($asset->file_path);
+                }
             }
-            $filePath = $request->file('image')->store('photo_assets', 'public');
+
+            $imageFile = $request->file('image');
+            $fileName = 'asset_' . time() . '_' . uniqid() . '.' . $imageFile->getClientOriginalExtension();
+            
+            // Simpan lokal
+            $imageFile->storeAs('photo_assets', $fileName, 'public');
+
+            // Upload ke Google Drive
+            $googleDriveService = app(\App\Services\GoogleDriveService::class);
+            $fileContent = file_get_contents($imageFile->getRealPath());
+            $driveFile = $googleDriveService->uploadFile($fileContent, $fileName, $imageFile->getMimeType());
+            $filePath = $driveFile['webContentLink'];
         }
 
         // Decode JSON dari frontend menjadi array PHP
@@ -124,8 +162,18 @@ class PhotoAssetController extends Controller
         if (!$asset)
             return response()->json(['success' => false, 'message' => 'Aset tidak ditemukan'], 404);
 
-        if (Storage::disk('public')->exists($asset->file_path)) {
-            Storage::disk('public')->delete($asset->file_path);
+        if (filter_var($asset->file_path, FILTER_VALIDATE_URL)) {
+            $parsedUrl = parse_url($asset->file_path);
+            parse_str($parsedUrl['query'] ?? '', $queryParams);
+            $fileId = $queryParams['id'] ?? null;
+            if ($fileId) {
+                $googleDriveService = app(\App\Services\GoogleDriveService::class);
+                $googleDriveService->deleteFile($fileId);
+            }
+        } else {
+            if (Storage::disk('public')->exists($asset->file_path)) {
+                Storage::disk('public')->delete($asset->file_path);
+            }
         }
 
         $asset->delete();

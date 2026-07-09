@@ -51,6 +51,38 @@ Route::get('/proxy-image', function (Request $request) {
         return response()->json(['error' => 'URL parameter is missing'], 400);
     }
 
+    if (filter_var($url, FILTER_VALIDATE_URL)) {
+        try {
+            if (strpos($url, 'drive.google.com') !== false) {
+                $parsedUrl = parse_url($url);
+                parse_str($parsedUrl['query'] ?? '', $queryParams);
+                $fileId = $queryParams['id'] ?? null;
+
+                if ($fileId) {
+                    $googleDriveService = app(\App\Services\GoogleDriveService::class);
+                    $fileData = $googleDriveService->downloadFile($fileId);
+                    
+                    return response($fileData['content'], 200)
+                        ->header('Content-Type', $fileData['mimeType'])
+                        ->header('Access-Control-Allow-Origin', '*');
+                }
+            }
+
+            // Fallback for general external URLs
+            $fileContent = file_get_contents($url);
+            $headers = get_headers($url, 1);
+            $mimeType = $headers['Content-Type'] ?? 'image/jpeg';
+            if (is_array($mimeType)) {
+                $mimeType = end($mimeType);
+            }
+            return response($fileContent, 200)
+                ->header('Content-Type', $mimeType)
+                ->header('Access-Control-Allow-Origin', '*');
+        } catch (\Exception $e) {
+            return response()->json(['error' => 'Failed to proxy external image: ' . $e->getMessage()], 500);
+        }
+    }
+
     $parsedUrl = parse_url($url);
     $path = $parsedUrl['path'] ?? '';
     $relativePath = str_replace('/storage/', '', $path);

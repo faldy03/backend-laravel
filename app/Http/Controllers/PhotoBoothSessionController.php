@@ -26,6 +26,8 @@ class PhotoBoothSessionController extends Controller
         try {
             DB::beginTransaction();
 
+            $googleDriveService = app(\App\Services\GoogleDriveService::class);
+
             // 2. Generate UUID untuk Sesi
             $sessionUuid = Str::uuid()->toString();
 
@@ -33,15 +35,18 @@ class PhotoBoothSessionController extends Controller
             // Final photo dari canvas Next.js PASTI berbentuk Base64
             $finalImage = $request->final_photo;
             $finalFileName = 'final_' . $sessionUuid . '.jpg';
-            $finalFilePath = 'sessions/' . $finalFileName;
+            $finalFilePathLocal = 'sessions/' . $finalFileName;
             
             $imageParts = explode(";base64,", $finalImage);
             $imageBase64 = base64_decode($imageParts[1]);
             
-            Storage::disk('public')->put($finalFilePath, $imageBase64);
+            // Simpan lokal (untuk printer & backup)
+            Storage::disk('public')->put($finalFilePathLocal, $imageBase64);
             
-            // Buat URL publik
-            $finalUrl = asset('storage/sessions/' . $finalFileName);
+            // Upload ke Google Drive
+            $finalDrive = $googleDriveService->uploadFile($imageBase64, $finalFileName, 'image/jpeg');
+            $finalUrl = $finalDrive['webContentLink']; // URL download langsung dari Google Drive
+            $finalFilePath = $finalDrive['webContentLink']; // Simpan URL Google Drive di database
 
             // 4. Simpan ke Database menggunakan Model (Eloquent)
             $session = PhotoboothSession::create([
@@ -55,19 +60,21 @@ class PhotoBoothSessionController extends Controller
             ]);
 
             // =================================================================
-            // 5. PENYELESAIAN BUG: Simpan Foto Mentah dengan Pengecekan Format
+            // 5. Simpan Foto Mentah ke Google Drive & Database
             // =================================================================
             if ($request->has('raw_photos')) {
                 foreach ($request->raw_photos as $index => $rawPhoto) {
                     $rawFileName = 'raw_' . $sessionUuid . '_' . $index . '.jpg';
-                    $rawFilePath = 'sessions/' . $rawFileName;
+                    $rawFilePathLocal = 'sessions/' . $rawFileName;
+                    $rawContent = null;
                     
                     // Cek apakah ini Base64 atau URL
                     if (strpos($rawPhoto, ';base64,') !== false) {
                         // Jika Base64 (dari kamera darurat/webcam)
                         $rawParts = explode(";base64,", $rawPhoto);
                         $rawBase64 = base64_decode($rawParts[1]);
-                        Storage::disk('public')->put($rawFilePath, $rawBase64);
+                        Storage::disk('public')->put($rawFilePathLocal, $rawBase64);
+                        $rawContent = $rawBase64;
                     } else {
                         // Jika URL biasa (dari Canon DSLR), ekstrak nama filenya
                         $parsedUrl = parse_url($rawPhoto);
@@ -78,13 +85,22 @@ class PhotoBoothSessionController extends Controller
                         
                         // Salin (Copy) file fisik dari folder public ke folder storage
                         if (File::exists($sourceFile)) {
-                            File::copy($sourceFile, Storage::disk('public')->path($rawFilePath));
+                            File::copy($sourceFile, Storage::disk('public')->path($rawFilePathLocal));
+                            $rawContent = File::get($sourceFile);
                         }
+                    }
+
+                    if ($rawContent) {
+                        // Upload ke Google Drive
+                        $rawDrive = $googleDriveService->uploadFile($rawContent, $rawFileName, 'image/jpeg');
+                        $rawPhotoPath = $rawDrive['webContentLink'];
+                    } else {
+                        $rawPhotoPath = $rawFilePathLocal; // Fallback jika upload gagal
                     }
 
                     SessionPhoto::create([
                         'photobooth_session_id' => $session->id,
-                        'raw_photo_path'        => $rawFilePath,
+                        'raw_photo_path'        => $rawPhotoPath,
                         'is_selected'           => true, 
                     ]);
                 }
@@ -96,7 +112,7 @@ class PhotoBoothSessionController extends Controller
             // 6. 🖨️ AUTO-PRINT KE DNP RX1HS (MELEMPAR KE HOT FOLDER)
             // =================================================================
             try {
-                $sourceFilePath = Storage::disk('public')->path($finalFilePath);
+                $sourceFilePath = Storage::disk('public')->path($finalFilePathLocal);
                 
                 // KITA KEMBALI GUNAKAN FOLDER 2x6
                 $hotFolderDirectory = 'C:\DNP\HotFolderPrint\Prints\s2x6'; 
